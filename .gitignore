@@ -1,0 +1,5 @@
+*.log
+logs/
+.fabric/
+clients/
+servers/
