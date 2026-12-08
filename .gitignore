@@ -1,0 +1,8 @@
+*.log
+logs/
+.fabric/
+clients/
+servers/
+.mixin.out/
+command_history.txt
+crash-reports/
