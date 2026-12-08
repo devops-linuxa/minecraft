@@ -313,6 +313,13 @@ def get_neoforge_versions(mc_version):
                 for v in modern:
                     if v.startswith(expected + ".") or v == expected:
                         result.append(v)
+        else:
+            parts = mc_version.split(".")
+            if len(parts) >= 2:
+                expected = ".".join(parts[:2])
+                for v in modern:
+                    if v.startswith(expected + "."):
+                        result.append(v)
         if result:
             return sorted(set(result), key=version_key, reverse=True)
     except Exception:
