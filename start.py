@@ -587,6 +587,39 @@ def download_vanilla_client(client_dir, mc_version):
         download_batch_parallel(asset_tasks, label="Ресурсы (Assets)")
 
 
+def install_fabric_client(client_dir, mc_version, loader_version):
+    url = (
+        f"{FABRIC_META}/versions/loader/"
+        f"{urllib.parse.quote(mc_version)}/"
+        f"{urllib.parse.quote(loader_version)}/profile/json"
+    )
+    profile = http_json(url)
+    profile_id = profile.get("id") or f"fabric-loader-{loader_version}-{mc_version}"
+    v_dir = client_dir / "versions" / profile_id
+    v_dir.mkdir(parents=True, exist_ok=True)
+    (v_dir / f"{profile_id}.json").write_text(json.dumps(profile, indent=2), encoding="utf-8")
+
+    tasks = []
+    for lib in profile.get("libraries", []):
+        name = lib.get("name")
+        if not name:
+            continue
+        rel_path = maven_to_path(name)
+        base_repo = lib.get("url") or "https://maven.fabricmc.net/"
+        if not base_repo.endswith("/"):
+            base_repo += "/"
+        tasks.append((base_repo + rel_path, client_dir / "libraries" / rel_path, lib.get("sha1")))
+    download_batch_parallel(tasks, label="Библиотеки загрузчика")
+
+    # Версия-профиль наследует 26.2, но лаунчер не добавляет jar родителя в classpath,
+    # поэтому кладём jar игры в папку профиля.
+    vanilla_jar = client_dir / "versions" / mc_version / f"{mc_version}.jar"
+    profile_jar = v_dir / f"{profile_id}.jar"
+    if vanilla_jar.exists() and not profile_jar.exists():
+        shutil.copyfile(vanilla_jar, profile_jar)
+    return profile_id
+
+
 def run_modloader_client_installer(client_dir, installer_url, java_path):
     installer_jar = client_dir / "modloader-installer.jar"
     download_file_with_bar(installer_url, installer_jar, label="Скачивание загрузчика")
@@ -710,8 +743,10 @@ def resolve_version_chain(client_dir, version_json_path, is_root=True):
 
 def install_client(name, mc_version, core_id, core_version, java_ver, java_path, ram_gb):
     client_dir = CLIENTS_DIR / safe_name(name)
+    if (client_dir / "client-info.json").exists():
+        raise RuntimeError(f"Клиент уже установлен:\n{client_dir}")
     if client_dir.exists() and any(client_dir.iterdir()):
-        raise RuntimeError(f"Папка клиента уже существует:\n{client_dir}")
+        print(f"Продолжаю установку в существующую папку: {client_dir}")
 
     client_dir.mkdir(parents=True, exist_ok=True)
     (client_dir / "mods").mkdir(exist_ok=True)
@@ -721,16 +756,20 @@ def install_client(name, mc_version, core_id, core_version, java_ver, java_path,
     download_vanilla_client(client_dir, mc_version)
 
     if core_id == "fabric":
-        installers = get_fabric_installers()
-        if not installers:
-            raise RuntimeError("Не удалось получить Fabric Installer.")
-        url = (
-            f"{FABRIC_META}/versions/loader/"
-            f"{urllib.parse.quote(mc_version)}/"
-            f"{urllib.parse.quote(core_version)}/"
-            f"{urllib.parse.quote(installers[0])}/client/jar"
-        )
-        run_modloader_client_installer(client_dir, url, java_path)
+        try:
+            install_fabric_client(client_dir, mc_version, core_version)
+        except Exception as e:
+            print(f"Установка через profile JSON не удалась ({e}), пробую инсталлятор...")
+            installers = get_fabric_installers()
+            if not installers:
+                raise RuntimeError("Не удалось получить Fabric Installer.")
+            url = (
+                f"{FABRIC_META}/versions/loader/"
+                f"{urllib.parse.quote(mc_version)}/"
+                f"{urllib.parse.quote(core_version)}/"
+                f"{urllib.parse.quote(installers[0])}/client/jar"
+            )
+            run_modloader_client_installer(client_dir, url, java_path)
     elif core_id == "forge":
         run_modloader_client_installer(client_dir, forge_installer_url(mc_version, core_version), java_path)
     elif core_id == "neoforge":
