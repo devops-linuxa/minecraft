@@ -853,6 +853,9 @@ def launch_client(info, username="marginal229"):
     if "-cp" not in resolved_jvm and "-classpath" not in resolved_jvm:
         resolved_jvm.extend(["-cp", cp_str])
 
+    ram_gb = float(info.get("ram_gb", 4))
+    ram_mb = int(round(ram_gb * 1024))
+
     if chain["game_args"]:
         raw_game = [subst(a) for a in chain["game_args"]]
     else:
@@ -888,8 +891,8 @@ def launch_client(info, username="marginal229"):
 
     cmd = [
         java_path,
-        f"-Xms{ram_gb}G",
-        f"-Xmx{ram_gb}G",
+        f"-Xms{ram_mb}M",
+        f"-Xmx{ram_mb}M",
         "-XX:+UseG1GC",
         *resolved_jvm,
         chain["main_class"],
@@ -980,7 +983,16 @@ def create_client_wizard():
     if not j_item:
         return
 
-    ram_gb = int(ask("\nОЗУ в ГБ [4]: ", "4") or "4")
+    try:
+        ram_gb = float((ask("\nОЗУ в ГБ [4]: ", "4") or "4").replace(",", "."))
+    except ValueError:
+        print("Нужно число (например 4 или 3.5).")
+        pause()
+        return
+    if ram_gb <= 0:
+        print("ОЗУ должно быть больше 0.")
+        pause()
+        return
     default_name = f"{mc_version}_{core['name']}_{core_version}"
     name = safe_name(ask(f"\nНазвание клиента [{default_name}]: ", default_name))
 
@@ -1028,11 +1040,17 @@ def edit_client_info(info):
             save_client_info(info)
         elif ch == "2":
             try:
-                info["ram_gb"] = int(ask("ОЗУ в ГБ [4]: ", str(info.get("ram_gb", 4))))
-                save_client_info(info)
+                val = float((ask("ОЗУ в ГБ [4]: ", str(info.get("ram_gb", 4))) or "4").replace(",", "."))
             except ValueError:
-                print("Нужно целое число.")
+                print("Нужно число (например 4 или 3.5).")
                 pause()
+                continue
+            if val <= 0:
+                print("ОЗУ должно быть больше 0.")
+                pause()
+                continue
+            info["ram_gb"] = val
+            save_client_info(info)
         elif ch == "3":
             info["java_path"] = ask("Путь к Java: ", info.get("java_path", "java"))
             save_client_info(info)
@@ -1141,10 +1159,10 @@ def write_server_properties(server_dir, port=25565, online_mode=False):
 
 
 def write_jvm_args(server_dir, ram_gb=4):
-    path = server_dir / "user_jvm_args.txt"
-    path.write_text(
-        f"-Xms{ram_gb}G\n"
-        f"-Xmx{ram_gb}G\n"
+    ram_mb = int(round(float(ram_gb) * 1024))
+    (server_dir / "user_jvm_args.txt").write_text(
+        f"-Xms{ram_mb}M\n"
+        f"-Xmx{ram_mb}M\n"
         "-XX:+UseG1GC\n"
         "-XX:+ParallelRefProcEnabled\n"
         "-XX:MaxGCPauseMillis=200\n",
@@ -1334,7 +1352,16 @@ def create_server_wizard():
     if not j_item:
         return
 
-    ram_gb = int(ask("\nОЗУ в ГБ [4]: ", "4") or "4")
+    try:
+        ram_gb = float((ask("\nОЗУ в ГБ [4]: ", "4") or "4").replace(",", "."))
+    except ValueError:
+        print("Нужно число (например 4 или 3.5).")
+        pause()
+        return
+    if ram_gb <= 0:
+        print("ОЗУ должно быть больше 0.")
+        pause()
+        return
     online_ans = ask("Online-mode (y/n) [n]: ", "n").lower()
     online_mode = online_ans in ("y", "yes", "true", "1")
     default_name = f"{mc_version}_{core['name']}_{core_version}"
@@ -1405,11 +1432,17 @@ def edit_server_info(info):
             apply_server_info(info)
         elif ch == "2":
             try:
-                info["ram_gb"] = int(ask("ОЗУ в ГБ [4]: ", str(info.get("ram_gb", 4))))
-                apply_server_info(info)
+                val = float((ask("ОЗУ в ГБ [4]: ", str(info.get("ram_gb", 4))) or "4").replace(",", "."))
             except ValueError:
-                print("Нужно целое число.")
+                print("Нужно число (например 4 или 3.5).")
                 pause()
+                continue
+            if val <= 0:
+                print("ОЗУ должно быть больше 0.")
+                pause()
+                continue
+            info["ram_gb"] = val
+            apply_server_info(info)
         elif ch == "3":
             ans = ask("Online-mode (y/n) [n]: ", "y" if info.get("online_mode") else "n").lower()
             info["online_mode"] = ans in ("y", "yes", "true", "1")
