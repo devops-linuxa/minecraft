@@ -39,3 +39,11 @@ start.py
 clients/<название>/   # клиенты
 servers/<название>/   # серверы
 ```
+
+Пуш из других веток:
+Помечаем коммиты, которые хотим пушнуть в origin ветку, например "[main]"
+Потом делаем:
+```bash
+git checkout main
+git cherry-pick $(git rev-list --reverse --grep="\[main\]" main..develop)
+```
