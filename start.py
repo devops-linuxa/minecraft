@@ -20,7 +20,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-BASE_DIR = Path.cwd()
+BASE_DIR = Path(__file__).resolve().parent
 CLIENTS_DIR = BASE_DIR / "clients"
 SERVERS_DIR = BASE_DIR / "servers"
 
@@ -78,6 +78,42 @@ def make_executable(path):
     if os.name != "nt" and path.exists():
         mode = path.stat().st_mode
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def resolve_java_path(java_path, java_version=None):
+    """Находит Java именно в текущей ОС, не доверяя старому абсолютному пути."""
+    required = int(java_version) if java_version not in (None, "") else None
+    javas = discover_system_javas()
+
+    # Сначала используем сохранённый путь, только если он существует на этой ОС
+    # и его версия подходит. Старые Linux/Windows пути автоматически отбрасываются.
+    if java_path:
+        candidate = shutil.which(str(java_path)) or str(java_path)
+        if Path(candidate).is_file():
+            version = parse_java_version(candidate)
+            if version and (required is None or version == required):
+                return str(Path(candidate).resolve())
+
+    # Затем выбираем обнаруженную в текущей системе Java нужной версии.
+    if required is not None:
+        for java in javas:
+            if java["version"] == required:
+                return java["path"]
+    if javas:
+        return javas[0]["path"]
+
+    raise RuntimeError("Не удалось найти Java в текущей системе. Установи Java и повтори запуск.")
+
+
+def run_java_with_path_recovery(cmd, cwd, **kwargs):
+    cwd = Path(cwd)
+    cwd.mkdir(parents=True, exist_ok=True)
+    try:
+        return subprocess.run(cmd, cwd=cwd, **kwargs)
+    except FileNotFoundError:
+        cmd = list(cmd)
+        cmd[0] = resolve_java_path(None)
+        return subprocess.run(cmd, cwd=cwd, **kwargs)
 
 
 def choose_from_list(title, items, formatter=None):
@@ -461,6 +497,12 @@ def discover_system_javas():
             seen.add(real)
             found.append({"path": real, "version": ver})
 
+    # JAVA_HOME может отличаться на Debian, Arch и Windows.
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        java_home_bin = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
+        add_java(str(java_home_bin))
+
     sys_java = shutil.which("java")
     if sys_java:
         add_java(sys_java)
@@ -628,6 +670,8 @@ def install_fabric_client(client_dir, mc_version, loader_version):
 
 
 def run_modloader_client_installer(client_dir, installer_url, java_path):
+    client_dir.mkdir(parents=True, exist_ok=True)
+    java_path = resolve_java_path(java_path)
     installer_jar = client_dir / "modloader-installer.jar"
     download_file_with_bar(installer_url, installer_jar, label="Скачивание загрузчика")
 
@@ -636,7 +680,7 @@ def run_modloader_client_installer(client_dir, installer_url, java_path):
         lp.write_text('{"profiles": {}, "clientToken": ""}\n', encoding="utf-8")
 
     print("Установка загрузчика (патчинг клиента)...")
-    res = subprocess.run(
+    res = run_java_with_path_recovery(
         [java_path, "-jar", installer_jar.name, "--installClient", str(client_dir)],
         cwd=client_dir,
         stdout=subprocess.DEVNULL,
@@ -749,6 +793,7 @@ def resolve_version_chain(client_dir, version_json_path, is_root=True):
 
 
 def install_client(name, mc_version, core_id, core_version, java_ver, java_path, ram_gb):
+    java_path = resolve_java_path(java_path, java_ver)
     client_dir = CLIENTS_DIR / safe_name(name)
     if (client_dir / "client-info.json").exists():
         raise RuntimeError(f"Клиент уже установлен:\n{client_dir}")
@@ -798,10 +843,15 @@ def install_client(name, mc_version, core_id, core_version, java_ver, java_path,
 
 def launch_client(info, username="marginal229"):
     client_dir = Path(info["_dir"]).resolve()
+    client_dir.mkdir(parents=True, exist_ok=True)
     mc_version = info["minecraft_version"]
     core_id = info["core"]
     ram_gb = info.get("ram_gb", 4)
-    java_path = info.get("java_path", "java")
+    java_path = resolve_java_path(info.get("java_path", "java"), info.get("java_version"))
+    if info.get("java_path") != java_path:
+        info["java_path"] = java_path
+        info["client_dir"] = str(client_dir)
+        save_client_info(info)
 
     prefix_map = {
         "neoforge": "neoforge",
@@ -911,7 +961,7 @@ def launch_client(info, username="marginal229"):
     print("=" * 70 + "\n")
 
     try:
-        res = subprocess.run(cmd, cwd=client_dir)
+        res = run_java_with_path_recovery(cmd, cwd=client_dir)
         print(f"\nКлиент завершил работу с кодом: {res.returncode}")
     except KeyboardInterrupt:
         print("\nПрервано.")
@@ -928,6 +978,10 @@ def load_client_info(client_dir):
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
         data["_dir"] = client_dir
+        current_dir = str(client_dir.resolve())
+        if data.get("client_dir") != current_dir:
+            data["client_dir"] = current_dir
+            p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return data
     except Exception:
         return None
@@ -1172,9 +1226,23 @@ def write_jvm_args(server_dir, ram_gb=4):
 
 def write_server_start_scripts(server_dir, core_id, java_path="java"):
     java_bin = f'"{java_path}"' if " " in java_path else java_path
+    java_dir = str(Path(java_path).resolve().parent)
     if core_id in ("forge", "neoforge"):
-        sh = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec ./run.sh nogui\n"
-        bat = "@echo off\ncd /d \"%~dp0\"\ncall run.bat nogui\n"
+        # Forge/NeoForge создают собственные run.sh/run.bat. Подставляем каталог
+        # актуальной Java в PATH, чтобы их внутренние скрипты не искали Java
+        # по старому пути с другой машины.
+        sh = (
+            "#!/bin/sh\n"
+            "cd \"$(dirname \"$0\")\"\n"
+            f"PATH=\"{java_dir}:$PATH\"; export PATH\n"
+            "exec ./run.sh nogui\n"
+        )
+        bat = (
+            "@echo off\n"
+            "cd /d \"%~dp0\"\n"
+            f"set \"PATH={java_dir};%PATH%\"\n"
+            "call run.bat nogui\n"
+        )
     else:
         sh = f"#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec {java_bin} @user_jvm_args.txt -jar server.jar nogui\n"
         bat = f"@echo off\ncd /d \"%~dp0\"\n{java_bin} @user_jvm_args.txt -jar server.jar nogui\n"
@@ -1187,6 +1255,7 @@ def write_server_start_scripts(server_dir, core_id, java_path="java"):
 
 
 def install_server(name, mc_version, core_id, core_version, java_ver, java_path, ram_gb=4, online_mode=False):
+    java_path = resolve_java_path(java_path, java_ver)
     server_dir = SERVERS_DIR / safe_name(name)
     if server_dir.exists() and any(server_dir.iterdir()):
         raise RuntimeError(f"Папка сервера уже существует:\n{server_dir}")
@@ -1222,7 +1291,7 @@ def install_server(name, mc_version, core_id, core_version, java_ver, java_path,
         installer = server_dir / "forge-installer.jar"
         download_file_with_bar(forge_installer_url(mc_version, core_version), installer, label="Скачивание Forge")
         print("Установка Forge сервера...")
-        res = subprocess.run([java_path, "-jar", installer.name, "--installServer"], cwd=server_dir, stdout=subprocess.DEVNULL)
+        res = run_java_with_path_recovery([java_path, "-jar", installer.name, "--installServer"], cwd=server_dir, stdout=subprocess.DEVNULL)
         installer.unlink(missing_ok=True)
         if res.returncode != 0:
             raise RuntimeError(f"Forge installer завершился с кодом {res.returncode}")
@@ -1231,7 +1300,7 @@ def install_server(name, mc_version, core_id, core_version, java_ver, java_path,
         installer = server_dir / "neoforge-installer.jar"
         download_file_with_bar(neoforge_download_url(mc_version, core_version), installer, label="Скачивание NeoForge")
         print("Установка NeoForge сервера...")
-        res = subprocess.run([java_path, "-jar", installer.name, "--installServer"], cwd=server_dir, stdout=subprocess.DEVNULL)
+        res = run_java_with_path_recovery([java_path, "-jar", installer.name, "--installServer"], cwd=server_dir, stdout=subprocess.DEVNULL)
         installer.unlink(missing_ok=True)
         if res.returncode != 0:
             raise RuntimeError(f"NeoForge installer завершился с кодом {res.returncode}")
@@ -1266,7 +1335,14 @@ def install_server(name, mc_version, core_id, core_version, java_ver, java_path,
 
 
 def launch_server(info):
-    server_dir = Path(info["_dir"])
+    server_dir = Path(info["_dir"]).resolve()
+    server_dir.mkdir(parents=True, exist_ok=True)
+    java_path = resolve_java_path(info.get("java_path", "java"), info.get("java_version"))
+    if info.get("java_path") != java_path:
+        info["java_path"] = java_path
+        info["server_dir"] = str(server_dir)
+        save_server_info(info)
+    write_server_start_scripts(server_dir, info.get("core", "vanilla"), java_path)
     cmd = ["cmd.exe", "/c", "start.bat"] if os.name == "nt" else ["/bin/sh", "start.sh"]
 
     clear()
@@ -1282,6 +1358,18 @@ def launch_server(info):
     try:
         res = subprocess.run(cmd, cwd=server_dir, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
         print(f"\nСервер остановлен (код: {res.returncode})")
+    except FileNotFoundError:
+        try:
+            server_dir.mkdir(parents=True, exist_ok=True)
+            java_path = resolve_java_path(None)
+            info["java_path"] = java_path
+            info["server_dir"] = str(server_dir)
+            save_server_info(info)
+            write_server_start_scripts(server_dir, info.get("core", "vanilla"), java_path)
+            res = subprocess.run(cmd, cwd=server_dir, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+            print(f"\nСервер остановлен (код: {res.returncode})")
+        except Exception as e:
+            print(f"\nОшибка запуска: {e}")
     except KeyboardInterrupt:
         print("\nПрервано.")
     except Exception as e:
@@ -1297,6 +1385,10 @@ def load_server_info(server_dir):
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
         data["_dir"] = server_dir
+        current_dir = str(server_dir.resolve())
+        if data.get("server_dir") != current_dir:
+            data["server_dir"] = current_dir
+            p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return data
     except Exception:
         return None
@@ -1529,6 +1621,95 @@ def servers_manager():
 
 
 # =========================
+# Startup path synchronization
+# =========================
+
+def _write_info_json(info_path, data):
+    """Сохраняет JSON без внутренних служебных полей менеджера."""
+    clean = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    info_path.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def refresh_all_paths():
+    """Актуализирует пути до показа меню при каждом запуске программы.
+
+    Корень проекта определяется расположением самого .py-файла, поэтому после
+    git pull/переноса репозитория на другую ОС папки clients/servers вычисляются
+    заново. Абсолютные пути из JSON другой машины не используются.
+    """
+    global BASE_DIR, CLIENTS_DIR, SERVERS_DIR
+    BASE_DIR = Path(__file__).resolve().parent
+    CLIENTS_DIR = BASE_DIR / "clients"
+    SERVERS_DIR = BASE_DIR / "servers"
+    CLIENTS_DIR.mkdir(parents=True, exist_ok=True)
+    SERVERS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("Актуализация путей для текущей системы...")
+    print(f"  ОС       : {platform.system()} ({platform.machine()})")
+    print(f"  Проект   : {BASE_DIR}")
+    print(f"  Клиенты  : {CLIENTS_DIR}")
+    print(f"  Серверы  : {SERVERS_DIR}")
+
+    javas = discover_system_javas()
+    if javas:
+        print("  Java     : " + ", ".join(f"{j['version']} -> {j['path']}" for j in javas))
+    else:
+        print("  Java     : НЕ НАЙДЕНА")
+
+    updated_clients = 0
+    updated_servers = 0
+    java_errors = []
+
+    # Обновляем каждый client-info.json, включая java_path и client_dir.
+    for client_dir in sorted(CLIENTS_DIR.iterdir()):
+        if not client_dir.is_dir():
+            continue
+        info_path = client_dir / "client-info.json"
+        if not info_path.is_file():
+            continue
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            info["client_dir"] = str(client_dir.resolve())
+            try:
+                info["java_path"] = resolve_java_path(info.get("java_path"), info.get("java_version"))
+            except Exception as exc:
+                java_errors.append(f"Клиент {client_dir.name}: {exc}")
+            _write_info_json(info_path, info)
+            updated_clients += 1
+        except Exception as exc:
+            print(f"  [!] Не удалось обновить {info_path}: {exc}")
+
+    # Обновляем каждый server-info.json и пересоздаём оба стартовых файла.
+    # На Linux будет использоваться start.sh, на Windows — start.bat;
+    # оба файла хранятся рядом и создаются с актуальным Java path текущей ОС.
+    for server_dir in sorted(SERVERS_DIR.iterdir()):
+        if not server_dir.is_dir():
+            continue
+        info_path = server_dir / "server-info.json"
+        if not info_path.is_file():
+            continue
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            info["server_dir"] = str(server_dir.resolve())
+            try:
+                info["java_path"] = resolve_java_path(info.get("java_path"), info.get("java_version"))
+            except Exception as exc:
+                java_errors.append(f"Сервер {server_dir.name}: {exc}")
+            _write_info_json(info_path, info)
+            if info.get("java_path"):
+                write_server_start_scripts(server_dir, info.get("core", "vanilla"), info["java_path"])
+            updated_servers += 1
+        except Exception as exc:
+            print(f"  [!] Не удалось обновить {info_path}: {exc}")
+
+    print(f"  Обновлено клиентов: {updated_clients}")
+    print(f"  Обновлено серверов: {updated_servers}")
+    for error in java_errors:
+        print(f"  [!] {error}")
+    print("Пути актуализированы.\n")
+
+
+# =========================
 # Main menu
 # =========================
 
@@ -1561,6 +1742,7 @@ def main_menu():
 
 def main():
     try:
+        refresh_all_paths()
         main_menu()
     except KeyboardInterrupt:
         print("\n\nВыход.")
